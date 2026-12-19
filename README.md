@@ -1,50 +1,47 @@
-# DINO-Style-Self-Supervised-Learning-from-Scratch
+# DINO from scratch on STL-10
 
-This project implements the DINO-style self-supervised learning pipeline with Vision Transformer from *"Emerging Properties in Self-Supervised Vision Transformers"*, and evaluates visual representations on several datasets.
+**How do image features and patch attention change as a small Vision Transformer learns without labels?**
 
-It also visualizes the evolving attention map of CLS token in last encoder layer while pretraining and conducts ablation study of multi-crop augmentation
+I trained a DINO-style ViT for 30 epochs on the unlabeled split of STL-10. I then evaluated four saved EMA teachers with the same frozen k-NN probe and measured how each attention head distributed its weight across image patches.
 
-## What I implemented
+[Evaluation notes](results/README.md) · [Per-image results](results/predictions/) · [Training code](src/training.py) · [Notebook](notebooks/DINO_Style_Self_Supervised_Learning_from_Scratch.ipynb)
 
-### DINO
+![STL-10 frozen k-NN accuracy and patch counts at epochs 1, 10, 20 and 30](results/trajectory.png)
 
-* Teacher / Student Distillation Pipeline
-* Centering and Sharpening
-* Global and Local Multi-Crop Augmentation
-* Teacher Momentum Encoder
-* Exponential Moving Average Update of Centering
+| STL-10 test set | Epoch 1 | Epoch 30 |
+| --- | ---: | ---: |
+| Frozen 20-NN accuracy | 27.79% | **46.56%** |
+| Mean patches covering 60% of attention | 105.1 | **26.3** |
 
-### Experiments
+By epoch 30, the k-NN classifier correctly labeled **3,725 of 8,000** test images using a bank of 5,000 training images. Across the six heads, the mean patch count fell from 105 to 26 out of 196.
 
-* Evaluation of DINO-pretrained visual representations
-* Transfer-learning comparison between DINO-pretrained and randomly initialized ViTs on STL-10 and Mini-ImageNet
-* Attention map evolving visualization
-* Multi-crop ablation
+These measurements come from a single training run. Attention concentration measures how broadly a head distributes its weight. It cannot establish object localization quality or explain the accuracy change.
 
-## Key Results
+## Implementation
 
-### Experiment 1: DINO Representation Evaluation
+- **Backbone** · An eight-block ViT with six heads, 192-dimensional tokens and 6 × 6 patches. Position embeddings are interpolated for local views.
+- **Self-distillation** · The EMA teacher sees two global views. The student sees the same views and two local crops. The loss averages six cross-view terms with centered, sharpened teacher targets.
+- **Evaluation** · The same deterministic preprocessing is used for both feature bank and queries. The attention statistic covers all six heads on all test images. The [original gallery](results/README.md#selected-historical-attention-maps) shows selected examples.
 
-| Dataset | DINO Pretrained | Random Init |
-| ----- | ----- | ----- |
-| Mini ImageNet | 43.5% | 36.9% |
+## Check the results
 
-### Experiment 2: Attention Map Evolving Visualization
+Recompute the table from the saved predictions with Python alone.
 
-<p align="center">
-  <img src="results/attention_maps/1154_1.png" width="22%">
-  <img src="results/attention_maps/1154_10.png" width="22%">
-  <img src="results/attention_maps/1154_20.png" width="22%">
-  <img src="results/attention_maps/1154_30.png" width="22%">
-</p>
+```bash
+python results/summarize.py
+```
 
-### Experiment 3: Multi-Crop Ablation
+For model inference or training, use Python 3.10+ with a compatible PyTorch and torchvision pair.
 
-| Multi-Crop | k-NN |
-| ----- | ------------: |
-| Enabled |        45.2% |
-| Disabled |        44.4% |
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
 
-## Tech Stack
+See [inference instructions](results/README.md#reproduce-the-table) for the checkpoint layout and dataset checksums. The notebook defaults to an offline check. Training and downloads are opt-in.
 
-PyTorch, Torchvision, Hugging Face, CUDA, Matplotlib, Jupyter Notebook
+## Follow-up
+
+In [Amplified Gram Anchoring](https://github.com/siinwook/Amplified-Gram-Anchoring), I investigated a related question at the patch level. Can strengthening selected patch-to-patch similarities improve dense prediction?
+
+Based on [Caron et al., *Emerging Properties in Self-Supervised Vision Transformers*, ICCV 2021](https://arxiv.org/abs/2104.14294).

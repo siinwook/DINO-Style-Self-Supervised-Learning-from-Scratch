@@ -1,118 +1,66 @@
-# Experimental Results
+# STL-10 · Evaluation notes
 
-This document summarizes the main experimental results and my observations.
+[Project overview](../README.md) · [Probe implementation](../src/probe.py) · [Predictions](predictions/) · [Training log](pretraining_loss.csv)
 
-Training conditions of experiments are indicated below
+## Frozen teacher checkpoints
 
----
+Each row uses a saved teacher from the same training run. The epoch numbers match the original attention gallery. These are four observations from one run, so the differences do not estimate variation across seeds.
 
-## 1. DINO Representation Evaluation
+| Epoch | Correct / 8,000 | Top-1 | Mean patches / 196 |
+| ---: | ---: | ---: | ---: |
+| [1](predictions/epoch_1.csv) | 2,223 | 27.79% | 105.14 |
+| [10](predictions/epoch_10.csv) | 3,011 | 37.64% | 38.00 |
+| [20](predictions/epoch_20.csv) | 3,557 | 44.46% | 27.33 |
+| [30](predictions/epoch_30.csv) | 3,725 | 46.56% | 26.30 |
 
-| Dataset | Random Chance | k-NN Probe | Linear Probe | Fine Tune | Random Init |
-| ----- | ----- | ----- | ----- | ----- | ----- |
-| Mini ImageNet | 1.0% | 19.2% | 24.0% | 43.5% | 36.9% |
-| STL-10 | 10.0% | 45.2% | 47.7% | 60.0% | 51.8% |
+### How to read the two measurements
 
-### Interpretation
+- **Classification.** Resize RGB images to 84 × 84 after scaling to float32 in [0, 1]. Apply the same deterministic transform to both splits. Extract the 192-dimensional CLS vector before the projection head. For each test image, retrieve the 20 nearest training vectors by cosine similarity and sum exp(similarity / 0.07) by class. Subtract the largest logit before exponentiation for numerical stability. Report top-1 accuracy over all 8,000 test images.
+- **Attention concentration.** For each last-layer head, remove the CLS-to-CLS weight and renormalize the remaining 196 patch weights. Sort in descending order and count the fewest patches needed to reach 60% of the mass. Average over all six heads and all 8,000 images, giving 48,000 counts per checkpoint. A smaller count means more concentrated attention. It says nothing about whether those patches cover the correct object.
+- **Scope.** Both measurements describe the same checkpoints. They cannot isolate the effect of local crops or establish a causal link between attention and classification. The test split is used for reporting at fixed epochs.
 
-- DINO pretrained features can be fed as good input to simple kNN classifier.
-- Considering that the random shot accuracy of Mini ImageNet is 1%, DINO-pretrained frozen features achieve substantially higher accuracy than random chance with both k-NN and linear probing.
-- The improvement after fine-tuning on Mini-ImageNet suggests that DINO pretraining learns well generalized features that can be easily fine-tuned in transfer learning of unseen images.
-- On STL-10, frozen DINO self-supervised backbone features adopted to straightforward k-NN and linear probing achieves comparable performance to fully supervised finetuned features(45.2%, 47.7% vs 51.8%).
+## Reproduce the table
 
----
+From the repository root, run `python results/summarize.py` to recompute the table from the CSV files. Each row contains the zero-based test index, true label, predicted label and six per-head patch counts. Use `python results/summarize.py --plot results/trajectory.png` to redraw the chart.
 
-## 2. Attention Map Evolving Visualization
+For fresh inference, place the four teacher state dictionaries under `checkpoints/` as listed in [teachers.sha256](teachers.sha256). If the archive is available, extract `DINO_teachers.zip` at the project root. The script downloads the two labeled [STL-10 Parquet splits](https://huggingface.co/datasets/tanganke/stl10/tree/49ae7f94508f7feae62baf836db284306eab0b0f/data) and verifies SHA-256 hashes. They contain 500 training and 800 test images per class. The training labels are used only in the feature bank.
 
-Segmentation masks are obtained by thresholding the self-attention map of most well-segmented head of each image to keep 60% of the mass. 
+```bash
+sha256sum -c results/teachers.sha256
+for epoch in 1 10 20 30; do
+  python -m src.probe --checkpoint "checkpoints/teacher_${epoch}_weights.pth" \
+    --output "runs/epoch_${epoch}.csv"
+done
+python results/summarize.py --folder runs
+```
 
-Each test image index is 1154, 2143, 2767 respectively and each column represents epoch of pretraining in order of 1, 10, 20, 30
+The reported run used CPU float32, batches of 32 for extraction and 192 for voting. The final partial batch is included. Hardware and library versions can affect near-ties. The CSV check verifies arithmetic independently of model inference.
 
-<p align="center">
-  <img src="./attention_maps/1154_1.png" width="22%">
-  <img src="./attention_maps/1154_10.png" width="22%">
-  <img src="./attention_maps/1154_20.png" width="22%">
-  <img src="./attention_maps/1154_30.png" width="22%">
-</p>
+## Training setup
 
-<p align="center">
-  <img src="./attention_maps/2143_1.png" width="22%">
-  <img src="./attention_maps/2143_10.png" width="22%">
-  <img src="./attention_maps/2143_20.png" width="22%">
-  <img src="./attention_maps/2143_30.png" width="22%">
-</p>
+| Component | Setting |
+| --- | --- |
+| Data | STL-10 unlabeled split for 30 epochs, batch size 192 |
+| Backbone | 8 transformer blocks, width 192, 6 heads, 6 × 6 patches, MLP width 768 |
+| Views | Teacher sees two 84 × 84 crops. Student sees both and two 36 × 36 crops. |
+| Objective | Six cross-view terms, 150 outputs, student / teacher temperatures 0.10 / 0.04 |
+| Updates | Teacher EMA 0.996, center momentum 0.9 |
+| Optimization | AdamW, weight decay 0.001, three warmup epochs to 0.0005, cosine decay to 0.00001 |
 
-<p align="center">
-  <img src="./attention_maps/2767_1.png" width="22%">
-  <img src="./attention_maps/2767_10.png" width="22%">
-  <img src="./attention_maps/2767_20.png" width="22%">
-  <img src="./attention_maps/2767_30.png" width="22%">
-</p>
+The [30 logged epoch losses](pretraining_loss.csv) were transcribed from the original notebook output. The training code applies each random transform to an entire batch, sharing parameters within that view. This is a small-scale implementation of the DINO idea. Its settings differ from the original paper.
 
-### Observation
+## Selected historical attention maps
 
-- Masks that were evenly distributed in the first epoch start to concentrate on the objects as the epochs increase.
-- In respect to the last row, the masks are on the parts except the airplane in the first epoch, and on the airplane in the other epochs.
+| Test image | Epoch 1 | Epoch 10 | Epoch 20 | Epoch 30 |
+| --- | --- | --- | --- | --- |
+| 1154 | ![Sample 1154 at epoch 1](attention_maps/1154_1.png) | ![Sample 1154 at epoch 10](attention_maps/1154_10.png) | ![Sample 1154 at epoch 20](attention_maps/1154_20.png) | ![Sample 1154 at epoch 30](attention_maps/1154_30.png) |
+| 2143 | ![Sample 2143 at epoch 1](attention_maps/2143_1.png) | ![Sample 2143 at epoch 10](attention_maps/2143_10.png) | ![Sample 2143 at epoch 20](attention_maps/2143_20.png) | ![Sample 2143 at epoch 30](attention_maps/2143_30.png) |
+| 2767 | ![Sample 2767 at epoch 1](attention_maps/2767_1.png) | ![Sample 2767 at epoch 10](attention_maps/2767_10.png) | ![Sample 2767 at epoch 20](attention_maps/2767_20.png) | ![Sample 2767 at epoch 30](attention_maps/2767_30.png) |
 
-### Interpretation
+The original gallery uses manually selected heads. The overlay threshold was applied to patch weights after dropping CLS without renormalizing. The numerical analysis above uses all heads and renormalizes first. The two displays therefore use different conventions. The [notebook](../notebooks/DINO_Style_Self_Supervised_Learning_from_Scratch.ipynb) can display all six heads under the new convention.
 
-- In the first epoch, most patches were attended uniformly, so there are a lot of patches, but as training goes on, the number of patches decreases and they gather on the objects.
-- The learned CLS attention increasingly concentrates on semantically relevant object regions.
+## Why the earlier comparison is excluded
 
----
+The original k-NN code allocated a single vote row per batch and used random transformations for the feature bank. The scratch baseline used an MLP while fine-tuning used a linear head. One notebook cell also divided test hits by the training-set size. These issues prevent a clean interpretation of the historical Mini-ImageNet comparison and the multi-crop ablation.
 
-## 3. Multi-Crop Ablation
-
-| Multi-Crop | k-NN Probe |
-| ----- | ------------: |
-| Enabled |        45.2% |
-| Disabled |        44.4% |
-
-### Interpretation
-
-- Multi-crop encourages model to learn 'local to global' correspondences and it leads to retain slightly more generalized visual features.
-
----
-
-### Training conditions
-
-**Pretraining**
-
-Conditions of linear head and fine tune are same with pretraining if not mentioned.
-
-| Conditions | Pretraining |
-|---|---|
-| Dataset | STL-10 (Unlabeled) |
-| Model | DINO-Style ViT |
-| Optimizer | AdamW |
-| Learning rate scheduler | Linear warmup + Cosine annealing |
-| Learning rate | Linear warmup to 0.0005(1-3 epoch), then cosine annealing to 0.00001(4-30 epoch) |
-| View of teacher and student | teachers: 2 global crops / students: 2 local crops |
-| Teacher temperature | 0.04 |
-| Student temperature | 0.1 |
-| Teacher momentum | 0.996 |
-| Centering momentum | 0.9 |
-| Output dimensionality K | 150 |
-| Batch size | 192 |
-| Epochs | 30 |
-| Data augmentation | RandomResized crop, Horizontal flip, Color jitter|
-| Weight decay | 0.001 |
-| Device | cuda |
-
-**Linear Head**
-
-| Conditions | Linear Head |
-|---|---|
-| Dataset | STL-10 (Train, Test) / Mini ImageNet |
-| Learning rate scheduler | Linear warmup + Cosine annealing |
-| Learning rate | Linear warmup to 0.0005(1-4 epoch), then cosine annealing to 0.00001(5-40 epoch) |
-| Data augmentation | Resize |
-| Weight decay | 0 |
-
-**Fine Tuning**
-
-| Conditions | Fine Tuning |
-|---|---|
-| Dataset | STL-10 (Trian, Test) / Mini ImageNet |
-| Learning rate scheduler | Linear warmup + Cosine annealing |
-| Learning rate | Linear warmup to 0.0005(1-4 epoch), then cosine annealing to 0.00001(5-40 epoch) |
+The revised training paths use the same linear head and optimization schedule for both initializations. The notebook rebuilds the shuffled loader with a fixed seed for each arm and explicitly unfreezes the fine-tuned backbone. A matched supervised rerun and a paired global-only run remain open experiments.

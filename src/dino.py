@@ -20,9 +20,10 @@ def forward_models(models, x):
   return x
 
 
+@torch.no_grad()
 def update_teacher(teacher, student, m=0.996):
   for param_t, param_s in zip(teacher.parameters(), student.parameters()):
-    param_t.data = param_t.data * m + param_s.data * (1.0 - m)
+    param_t.lerp_(param_s, 1.0 - m)
 
 
 def dino_loss(s,t,C,S_temp,T_temp):

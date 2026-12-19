@@ -1,54 +1,42 @@
+"""Show CLS attention across all heads without selecting one by eye."""
 import torch
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
+from .probe import patch_counts
+
+
+@torch.inference_mode()
+def attention_masks(model, image, device, mass=0.6):
+    if not 0 < mass < 1:
+        raise ValueError("mass must lie between 0 and 1")
+    model.to(device).eval()
+    layer = model.Encoder.EncBlcockList[-1].Attention
+    previous = layer.save_attention
+    try:
+        layer.save_attention = True
+        model(image.unsqueeze(0).to(device))
+        weights = layer.attention_map[0, :, 0, 1:]
+        counts = patch_counts(layer.attention_map, mass)[0]
+        ranks = weights.argsort(-1, descending=True).argsort(-1)
+        masks = (ranks < counts[:, None]).float()
+        h, w = image.shape[-2:]
+        masks = masks.reshape(-1, 1, h // model.patch_size, w // model.patch_size)
+        pixels = F.interpolate(masks, size=(h, w), mode="nearest")
+        return pixels[:, 0].cpu(), counts.cpu()
+    finally:
+        layer.attention_map = None
+        layer.save_attention = previous
 
 
 def visualize_attention_map(model, image, idx, device):
-  img = image.unsqueeze(0).to(device)
-
-  model.to(device)
-  model.eval()
-
-  last_attention = model.Encoder.EncBlcockList[-1].Attention
-  last_attention.save_attention = True
-
-  with torch.no_grad():
-    out = model(img)
-
-  attention_map = last_attention.attention_map[:,:,0,:].squeeze(0)
-  image_np = image.permute(1,2,0).cpu().numpy()
-
-  fig, axes = plt.subplots(3,3,figsize=(15,15),dpi=120)
-  axes = axes.flatten()
-
-  axes[0].axis("off")
-  axes[1].imshow(image_np)
-  axes[1].set_title(f"Original: STL-10 test index {idx}",fontsize=15)
-  axes[1].axis("off")
-  axes[2].axis("off")
-
-  for head in range(6):
-    head_values, head_indices = attention_map[head][1:].sort(descending=True)
-
-    selected_indices = []
-    mass = 0.0
-    for i in range(len(head_values)):
-      mass += head_values[i].item()
-      selected_indices.append(head_indices[i].item())
-      if mass >= 0.6:
-        break
-
-    patch_mask = torch.zeros(14*14)
-    patch_mask[torch.tensor(selected_indices)] = 1
-    patch_mask = patch_mask.reshape(1,1,14,14)
-
-    pixel_mask = F.interpolate(patch_mask,size=image.shape[-2:],mode="nearest")[0,0]
-    mask_np = pixel_mask.cpu().numpy()
-
-    axes[head+3].imshow(image_np)
-    axes[head+3].imshow(mask_np,alpha=0.45,vmin=0,vmax=1)
-    axes[head+3].set_title(f"Head {head+1} ({len(selected_indices)} patches)",fontsize=15)
-    axes[head+3].axis("off")
-
-  plt.tight_layout()
-  plt.show()
+    masks, counts = attention_masks(model, image, device)
+    fig, axes = plt.subplots(1, len(masks) + 1, figsize=(14, 2.5), layout="constrained")
+    for i, ax in enumerate(axes):
+        ax.imshow(image.permute(1, 2, 0).cpu())
+        ax.set_axis_off()
+        if i:
+            ax.imshow(masks[i - 1], alpha=0.45, vmin=0, vmax=1, cmap="viridis")
+            ax.set_title(f"Head {i} · {int(counts[i-1])}")
+        else:
+            ax.set_title(f"Image {idx}")
+    return fig

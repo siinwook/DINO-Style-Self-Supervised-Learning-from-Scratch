@@ -1,66 +1,65 @@
+"""Accuracy is a fraction over the examples actually visited by the loader."""
 import torch
 import torch.nn.functional as F
 
-from .dino import forward_models
 
-
+@torch.inference_mode()
 def forward_features(model, dataloader, device):
-  train_features = []
-  train_labels = []
-
-  for _, (x, label) in enumerate(dataloader):
-    x, label = x.to(device), label.to(device)
-    with torch.no_grad():
-      logits = model(x)
-    train_features.append(logits)
-    train_labels.append(label)
-
-  train_features = torch.cat(train_features, dim=0).to(device)
-  train_labels = torch.cat(train_labels, dim=0).to(device)
-
-  return train_features, train_labels
+    model.eval()
+    features, labels = [], []
+    for x, y in dataloader:
+        features.append(model(x.to(device)))
+        labels.append(y.to(device).long().reshape(-1))
+    if not features:
+        raise ValueError("Empty feature bank")
+    return torch.cat(features), torch.cat(labels)
 
 
-def knn_eval(model, train_dataloader, test_dataloader, num_classes, device):
-  model.eval()
-
-  train_features, train_labels = forward_features(model, train_dataloader, device)
-  train_features = F.normalize(train_features, dim=-1)
-
-  current=0
-  for _, (x, label) in enumerate(test_dataloader):
-    x, label = x.to(device), label.to(device)
-
-    target_features = model(x)
-    target_features = F.normalize(target_features, dim=-1)
-
-    cos_similarity = target_features @ train_features.T
-
-    knn_similarity, index = cos_similarity.topk(k=20, dim=-1, largest=True)
-    knn_label = train_labels[index]
-
-    weights = torch.exp(knn_similarity / 0.07)
-
-    class_score = torch.zeros(1,num_classes,device = device)
-    class_score.scatter_add_(1, knn_label.long(), weights)
-
-    prediction = class_score.argmax(dim=-1)
-    current += (prediction == label).sum().item()
-
-  return current / len(test_dataloader.dataset)
+@torch.inference_mode()
+def weighted_knn(bank, labels, queries, num_classes, k=20, temperature=0.07):
+    """Cosine neighbors, with one independent weighted vote per query."""
+    if not 1 <= k <= len(bank) or temperature <= 0:
+        raise ValueError("Require 1 <= k <= bank size and positive temperature")
+    labels = labels.long().reshape(-1)
+    if len(labels) != len(bank) or labels.min() < 0 or labels.max() >= num_classes:
+        raise ValueError("Expected one valid class ID per bank vector")
+    similarities = F.normalize(queries.float(), dim=-1) @ F.normalize(bank.float(), dim=-1).T
+    vals, idx = similarities.topk(k, dim=1)
+    # Subtracting the row maximum scales all votes in that row equally.
+    weights = ((vals - vals[:, :1]) / temperature).exp()
+    scores = weights.new_zeros((len(queries), num_classes))
+    scores.scatter_add_(1, labels[idx], weights)
+    return scores.argmax(1)
 
 
-def eval_classifier(model, classifier, test_dataloader, test_dataset, device):
-  model.eval()
-  classifier.eval()
+@torch.inference_mode()
+def _accuracy(predict, loader, device):
+    correct = seen = 0
+    for x, y in loader:
+        target = y.to(device).reshape(-1)
+        pred = predict(x.to(device))
+        if pred.shape != target.shape:
+            raise ValueError("Expected one prediction per label")
+        correct += int((pred == target).sum())
+        seen += len(target)
+    if not seen:
+        raise ValueError("Empty evaluation loader")
+    return correct / seen
 
-  current = 0
-  with torch.no_grad():
-    for _, (x, label) in enumerate(test_dataloader):
-      x, label = x.to(device), label.to(device)
 
-      logits = forward_models([model,classifier],x)
+@torch.inference_mode()
+def knn_eval(model, train_dataloader, test_dataloader, num_classes, device, k=20, temperature=0.07):
+    bank, labels = forward_features(model, train_dataloader, device)
 
-      current += (logits.argmax(dim=-1) == label).sum()
+    def predict(x):
+        return weighted_knn(bank, labels, model(x), num_classes, k, temperature)
 
-  return current / len(test_dataset)
+    return _accuracy(predict, test_dataloader, device)
+
+
+@torch.inference_mode()
+def eval_classifier(model, classifier, test_dataloader, test_dataset=None, device="cpu"):
+    """Keep the old test_dataset argument for callers using the original signature."""
+    model.eval()
+    classifier.eval()
+    return _accuracy(lambda x: classifier(model(x)).argmax(1), test_dataloader, device)
